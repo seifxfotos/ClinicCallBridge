@@ -6,8 +6,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.*
 import android.provider.CallLog
-import android.telephony.PhoneStateListener
-import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -18,17 +16,106 @@ import kotlin.concurrent.thread
 
 class CallBridgeService : Service() {
 
-    private val DB_URL = "https://today-2d146-default-rtdb.firebaseio.com"
+    companion object {
+        private const val DB_URL = "https://today-2d146-default-rtdb.firebaseio.com"
+        @Volatile var activeCommand: JSONObject? = null
+        @Volatile var wasOffhook = false
+        @Volatile var callStartTimeMs = 0L
+
+        fun onPhoneOffhook() {
+            if (activeCommand != null) {
+                wasOffhook = true
+            }
+        }
+
+        fun onPhoneIdle(context: Context) {
+            val cmd = activeCommand
+            if (cmd != null && wasOffhook) {
+                wasOffhook = false
+                activeCommand = null
+                // إيقاف شريط الاتصال في الموقع فوراً
+                thread {
+                    try {
+                        val doneCmd = JSONObject(cmd.toString()).apply {
+                            put("status", "finishing")
+                        }
+                        httpPutStatic("$DB_URL/call_commands/active_call.json", doneCmd.toString())
+                    } catch (_: Exception) {}
+                }
+                // قراءة سجل المكالمات بعد 800 ملي ثانية فقط ليتمكن النظام من كتابة السجل
+                Handler(Looper.getMainLooper()).postDelayed({
+                    readLastCallAndUpload(context.applicationContext, cmd, callStartTimeMs)
+                }, 800)
+            }
+        }
+
+        private fun readLastCallAndUpload(context: Context, cmd: JSONObject, startMs: Long) {
+            thread {
+                var durationSec = 0
+                try {
+                    val cursor = context.contentResolver.query(
+                        CallLog.Calls.CONTENT_URI,
+                        arrayOf(CallLog.Calls.DURATION, CallLog.Calls.DATE, CallLog.Calls.TYPE),
+                        "${CallLog.Calls.TYPE} = ?",
+                        arrayOf(CallLog.Calls.OUTGOING_TYPE.toString()),
+                        "${CallLog.Calls.DATE} DESC"
+                    )
+                    cursor?.use {
+                        if (it.moveToFirst()) {
+                            val callDate = it.getLong(it.getColumnIndexOrThrow(CallLog.Calls.DATE))
+                            if (callDate >= startMs - 15000) {
+                                durationSec = it.getInt(it.getColumnIndexOrThrow(CallLog.Calls.DURATION))
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                val answered = durationSec > 0
+                val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
+                val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                val callId = "call_${System.currentTimeMillis()}"
+
+                val logJson = JSONObject().apply {
+                    put("patientId", cmd.optString("patientId"))
+                    put("patientName", cmd.optString("patientName"))
+                    put("phone", cmd.optString("phone"))
+                    put("agent", cmd.optString("agent"))
+                    put("answered", answered)
+                    put("durationSec", durationSec)
+                    put("timestamp", nowIso)
+                    put("dateStr", todayStr)
+                    put("outcome", if (answered) "pending_note" else "no_answer")
+                    put("note", "")
+                    put("source", "android_call_log")
+                }
+
+                httpPutStatic("$DB_URL/call_logs/$callId.json", logJson.toString())
+
+                val doneCmd = JSONObject(cmd.toString()).apply {
+                    put("status", "completed")
+                    put("answered", answered)
+                    put("durationSec", durationSec)
+                }
+                httpPutStatic("$DB_URL/call_commands/active_call.json", doneCmd.toString())
+            }
+        }
+
+        private fun httpPutStatic(urlStr: String, body: String) {
+            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            conn.requestMethod = "PUT"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(body.toByteArray()) }
+            conn.responseCode
+        }
+    }
+
     private var isRunning = false
-    private var activeCommand: JSONObject? = null
     private var lastHandledCommandId = ""
-    private var wasOffhookOrRinging = false
-    private var callStartTimeMs = 0L
 
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
-        registerPhoneListener()
         isRunning = true
         startPollingCommands()
     }
@@ -60,20 +147,20 @@ class CallBridgeService : Service() {
                         if (status == "pending" && cmdId != lastHandledCommandId) {
                             lastHandledCommandId = cmdId
                             activeCommand = cmd
-                            wasOffhookOrRinging = false
+                            wasOffhook = false
                             callStartTimeMs = System.currentTimeMillis()
-                            updateCommandStatus("ringing")
+                            val ringingCmd = JSONObject(cmd.toString()).apply {
+                                put("status", "ringing")
+                            }
+                            httpPutStatic("$DB_URL/call_commands/active_call.json", ringingCmd.toString())
                             dialNumber(cmd.optString("phone"))
-                        } else if (activeCommand != null && System.currentTimeMillis() - callStartTimeMs > 20000 && !wasOffhookOrRinging) {
-                            val staleCmd = activeCommand!!
-                            activeCommand = null
-                            readLastCallAndUpload(staleCmd)
                         }
                     } else {
                         activeCommand = null
+                        wasOffhook = false
                     }
                 } catch (_: Exception) {}
-                Thread.sleep(1200)
+                Thread.sleep(1000)
             }
         }
     }
@@ -86,105 +173,10 @@ class CallBridgeService : Service() {
         startActivity(intent)
     }
 
-    @Suppress("DEPRECATION")
-    private fun registerPhoneListener() {
-        val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-        tm.listen(object : PhoneStateListener() {
-            override fun onCallStateChanged(state: Int, phoneNumber: String?) {
-                when (state) {
-                    TelephonyManager.CALL_STATE_OFFHOOK, TelephonyManager.CALL_STATE_RINGING -> {
-                        if (activeCommand != null) wasOffhookOrRinging = true
-                    }
-                    TelephonyManager.CALL_STATE_IDLE -> {
-                        if (activeCommand != null && wasOffhookOrRinging) {
-                            wasOffhookOrRinging = false
-                            val cmdCopy = activeCommand!!
-                            activeCommand = null
-                            Handler(Looper.getMainLooper()).postDelayed({
-                                readLastCallAndUpload(cmdCopy)
-                            }, 2000)
-                        }
-                    }
-                }
-            }
-        }, PhoneStateListener.LISTEN_CALL_STATE)
-    }
-
-    private fun readLastCallAndUpload(cmd: JSONObject) {
-        thread {
-            var durationSec = 0
-            try {
-                val cursor = contentResolver.query(
-                    CallLog.Calls.CONTENT_URI,
-                    arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.DURATION, CallLog.Calls.DATE, CallLog.Calls.TYPE),
-                    "${CallLog.Calls.TYPE} = ?",
-                    arrayOf(CallLog.Calls.OUTGOING_TYPE.toString()),
-                    "${CallLog.Calls.DATE} DESC"
-                )
-                cursor?.use {
-                    if (it.moveToFirst()) {
-                        val callDate = it.getLong(it.getColumnIndexOrThrow(CallLog.Calls.DATE))
-                        if (callDate >= callStartTimeMs - 15000) {
-                            durationSec = it.getInt(it.getColumnIndexOrThrow(CallLog.Calls.DURATION))
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-
-            val answered = durationSec > 0
-            val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
-            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            val callId = "call_${System.currentTimeMillis()}"
-
-            val logJson = JSONObject().apply {
-                put("patientId", cmd.optString("patientId"))
-                put("patientName", cmd.optString("patientName"))
-                put("phone", cmd.optString("phone"))
-                put("agent", cmd.optString("agent"))
-                put("answered", answered)
-                put("durationSec", durationSec)
-                put("timestamp", nowIso)
-                put("dateStr", todayStr)
-                put("outcome", if (answered) "pending_note" else "no_answer")
-                put("note", "")
-                put("source", "android_call_log")
-            }
-
-            httpPut("$DB_URL/call_logs/$callId.json", logJson.toString())
-
-            val doneCmd = JSONObject(cmd.toString()).apply {
-                put("status", "completed")
-                put("answered", answered)
-                put("durationSec", durationSec)
-            }
-            httpPut("$DB_URL/call_commands/active_call.json", doneCmd.toString())
-        }
-    }
-
-    private fun updateCommandStatus(status: String) {
-        thread {
-            try {
-                activeCommand?.let {
-                    it.put("status", status)
-                    httpPut("$DB_URL/call_commands/active_call.json", it.toString())
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
     private fun httpGet(urlStr: String): String? {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.requestMethod = "GET"
         return conn.inputStream.bufferedReader().use { it.readText() }
-    }
-
-    private fun httpPut(urlStr: String, body: String) {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.requestMethod = "PUT"
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.outputStream.use { it.write(body.toByteArray()) }
-        conn.responseCode
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
