@@ -21,6 +21,7 @@ class CallBridgeService : Service() {
     private val DB_URL = "https://today-2d146-default-rtdb.firebaseio.com"
     private var isRunning = false
     private var activeCommand: JSONObject? = null
+    private var lastHandledCommandId = ""
     private var wasOffhookOrRinging = false
     private var callStartTimeMs = 0L
 
@@ -53,16 +54,26 @@ class CallBridgeService : Service() {
                     val raw = httpGet("$DB_URL/call_commands/active_call.json")
                     if (!raw.isNullOrEmpty() && raw != "null") {
                         val cmd = JSONObject(raw)
-                        if (cmd.optString("status") == "pending" && activeCommand == null) {
+                        val status = cmd.optString("status")
+                        val cmdId = cmd.optString("commandId")
+
+                        if (status == "pending" && cmdId != lastHandledCommandId) {
+                            lastHandledCommandId = cmdId
                             activeCommand = cmd
+                            wasOffhookOrRinging = false
                             callStartTimeMs = System.currentTimeMillis()
                             updateCommandStatus("ringing")
-                            val phone = cmd.optString("phone")
-                            dialNumber(phone)
+                            dialNumber(cmd.optString("phone"))
+                        } else if (activeCommand != null && System.currentTimeMillis() - callStartTimeMs > 20000 && !wasOffhookOrRinging) {
+                            val staleCmd = activeCommand!!
+                            activeCommand = null
+                            readLastCallAndUpload(staleCmd)
                         }
+                    } else {
+                        activeCommand = null
                     }
                 } catch (_: Exception) {}
-                Thread.sleep(1500)
+                Thread.sleep(1200)
             }
         }
     }
@@ -113,7 +124,7 @@ class CallBridgeService : Service() {
                 cursor?.use {
                     if (it.moveToFirst()) {
                         val callDate = it.getLong(it.getColumnIndexOrThrow(CallLog.Calls.DATE))
-                        if (callDate >= callStartTimeMs - 10000) {
+                        if (callDate >= callStartTimeMs - 15000) {
                             durationSec = it.getInt(it.getColumnIndexOrThrow(CallLog.Calls.DURATION))
                         }
                     }
