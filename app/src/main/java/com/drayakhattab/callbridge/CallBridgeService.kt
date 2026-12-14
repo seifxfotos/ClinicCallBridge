@@ -3,13 +3,16 @@ package com.drayakhattab.callbridge
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.*
 import android.provider.CallLog
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.concurrent.thread
@@ -18,9 +21,17 @@ class CallBridgeService : Service() {
 
     companion object {
         private const val DB_URL = "https://today-2d146-default-rtdb.firebaseio.com"
+        private const val STORAGE_BUCKET = "today-2d146.firebasestorage.app"
+
         @Volatile var activeCommand: JSONObject? = null
         @Volatile var wasOffhook = false
+        @Volatile var isCallAnsweredLive = false
         @Volatile var callStartTimeMs = 0L
+        @Volatile var answeredStartTimeMs = 0L
+
+        private var mediaRecorder: MediaRecorder? = null
+        private var currentAudioFile: File? = null
+        @Volatile private var isRecording = false
 
         fun onPhoneOffhook() {
             if (activeCommand != null) {
@@ -28,12 +39,94 @@ class CallBridgeService : Service() {
             }
         }
 
+        fun onCallAnsweredDetected(context: Context) {
+            val cmd = activeCommand ?: return
+            if (isCallAnsweredLive) return
+
+            isCallAnsweredLive = true
+            answeredStartTimeMs = System.currentTimeMillis()
+
+            // بدء التسجيل الصوتي المباشر فور رد المريض
+            startVoiceRecording(context.applicationContext)
+
+            // تحديث الحالة في الموقع فوراً إلى in_call ليبدأ العداد الأخضر
+            thread {
+                try {
+                    val liveCmd = JSONObject(cmd.toString()).apply {
+                        put("status", "in_call")
+                        put("answeredAt", answeredStartTimeMs)
+                    }
+                    httpPutStatic("$DB_URL/call_commands/active_call.json", liveCmd.toString())
+                } catch (_: Exception) {}
+            }
+        }
+
+        private fun startVoiceRecording(context: Context) {
+            if (isRecording) return
+            try {
+                val recDir = File(context.cacheDir, "call_recs").apply { if (!exists()) mkdirs() }
+                val file = File(recDir, "rec_${System.currentTimeMillis()}.m4a")
+
+                val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(context)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaRecorder()
+                }
+
+                // VOICE_RECOGNITION يعمل مع AccessibilityService لالتقاط صوت المايك والسماعة على مختلف الأجهزة
+                recorder.setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                recorder.setAudioEncodingBitRate(32000)
+                recorder.setAudioSamplingRate(16000)
+                recorder.setOutputFile(file.absolutePath)
+                recorder.prepare()
+                recorder.start()
+
+                mediaRecorder = recorder
+                currentAudioFile = file
+                isRecording = true
+            } catch (_: Exception) {
+                isRecording = false
+                currentAudioFile = null
+                mediaRecorder = null
+            }
+        }
+
+        private fun stopVoiceRecording(): File? {
+            if (!isRecording) return null
+            val recordedFile = currentAudioFile
+            try {
+                mediaRecorder?.stop()
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    mediaRecorder?.release()
+                } catch (_: Exception) {}
+                mediaRecorder = null
+                isRecording = false
+                currentAudioFile = null
+            }
+            return if (recordedFile != null && recordedFile.exists() && recordedFile.length() > 1024) {
+                recordedFile
+            } else {
+                recordedFile?.delete()
+                null
+            }
+        }
+
         fun onPhoneIdle(context: Context) {
             val cmd = activeCommand
             if (cmd != null && wasOffhook) {
+                val audioFile = stopVoiceRecording()
+                val liveAnswered = isCallAnsweredLive
+                val liveStartMs = answeredStartTimeMs
+
                 wasOffhook = false
+                isCallAnsweredLive = false
                 activeCommand = null
-                // إيقاف شريط الاتصال في الموقع فوراً
+
                 thread {
                     try {
                         val doneCmd = JSONObject(cmd.toString()).apply {
@@ -42,14 +135,21 @@ class CallBridgeService : Service() {
                         httpPutStatic("$DB_URL/call_commands/active_call.json", doneCmd.toString())
                     } catch (_: Exception) {}
                 }
-                // قراءة سجل المكالمات بعد 800 ملي ثانية فقط ليتمكن النظام من كتابة السجل
+
                 Handler(Looper.getMainLooper()).postDelayed({
-                    readLastCallAndUpload(context.applicationContext, cmd, callStartTimeMs)
-                }, 800)
+                    readLastCallAndUpload(context.applicationContext, cmd, callStartTimeMs, liveAnswered, liveStartMs, audioFile)
+                }, 850)
             }
         }
 
-        private fun readLastCallAndUpload(context: Context, cmd: JSONObject, startMs: Long) {
+        private fun readLastCallAndUpload(
+            context: Context,
+            cmd: JSONObject,
+            startMs: Long,
+            liveAnswered: Boolean,
+            liveStartMs: Long,
+            audioFile: File?
+        ) {
             thread {
                 var durationSec = 0
                 try {
@@ -70,10 +170,22 @@ class CallBridgeService : Service() {
                     }
                 } catch (_: Exception) {}
 
-                val answered = durationSec > 0
+                if (durationSec == 0 && liveAnswered && liveStartMs > 0) {
+                    durationSec = ((System.currentTimeMillis() - liveStartMs) / 1000L).toInt().coerceAtLeast(1)
+                }
+
+                val answered = durationSec > 0 || liveAnswered
                 val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
                 val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                 val callId = "call_${System.currentTimeMillis()}"
+
+                var recordingUrl = ""
+                var storagePath = ""
+                if (audioFile != null) {
+                    storagePath = "call_recordings/$todayStr/$callId.m4a"
+                    recordingUrl = uploadAudioToFirebaseStorage(audioFile, storagePath)
+                    audioFile.delete()
+                }
 
                 val logJson = JSONObject().apply {
                     put("patientId", cmd.optString("patientId"))
@@ -86,6 +198,8 @@ class CallBridgeService : Service() {
                     put("dateStr", todayStr)
                     put("outcome", if (answered) "pending_note" else "no_answer")
                     put("note", "")
+                    put("recordingUrl", recordingUrl)
+                    put("storagePath", storagePath)
                     put("source", "android_call_log")
                 }
 
@@ -97,6 +211,39 @@ class CallBridgeService : Service() {
                     put("durationSec", durationSec)
                 }
                 httpPutStatic("$DB_URL/call_commands/active_call.json", doneCmd.toString())
+            }
+        }
+
+        private fun uploadAudioToFirebaseStorage(file: File, storagePath: String): String {
+            return try {
+                val encodedPath = URLEncoder.encode(storagePath, "UTF-8")
+                val uploadUrl = "https://firebasestorage.googleapis.com/v0/b/$STORAGE_BUCKET/o?uploadType=media&name=$encodedPath"
+                val conn = URL(uploadUrl).openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "audio/mp4")
+                conn.setFixedLengthStreamingMode(file.length())
+
+                file.inputStream().use { input ->
+                    conn.outputStream.use { output ->
+                        input.copyTo(output)
+                    }
+                }
+
+                if (conn.responseCode in 200..299) {
+                    val respText = conn.inputStream.bufferedReader().use { it.readText() }
+                    val respJson = JSONObject(respText)
+                    val token = respJson.optString("downloadTokens")
+                    if (token.isNotEmpty()) {
+                        "https://firebasestorage.googleapis.com/v0/b/$STORAGE_BUCKET/o/$encodedPath?alt=media&token=$token"
+                    } else {
+                        "https://firebasestorage.googleapis.com/v0/b/$STORAGE_BUCKET/o/$encodedPath?alt=media"
+                    }
+                } else {
+                    ""
+                }
+            } catch (_: Exception) {
+                ""
             }
         }
 
@@ -148,6 +295,8 @@ class CallBridgeService : Service() {
                             lastHandledCommandId = cmdId
                             activeCommand = cmd
                             wasOffhook = false
+                            isCallAnsweredLive = false
+                            answeredStartTimeMs = 0L
                             callStartTimeMs = System.currentTimeMillis()
                             val ringingCmd = JSONObject(cmd.toString()).apply {
                                 put("status", "ringing")
@@ -158,6 +307,7 @@ class CallBridgeService : Service() {
                     } else {
                         activeCommand = null
                         wasOffhook = false
+                        isCallAnsweredLive = false
                     }
                 } catch (_: Exception) {}
                 Thread.sleep(1000)
