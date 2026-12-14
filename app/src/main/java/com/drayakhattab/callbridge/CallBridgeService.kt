@@ -12,7 +12,6 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.concurrent.thread
@@ -21,7 +20,7 @@ class CallBridgeService : Service() {
 
     companion object {
         private const val DB_URL = "https://today-2d146-default-rtdb.firebaseio.com"
-        private const val STORAGE_BUCKET = "today-2d146.firebasestorage.app"
+        private const val UPLOAD_ENDPOINT = "https://catbox.moe/user/api.php"
 
         @Volatile var activeCommand: JSONObject? = null
         @Volatile var wasOffhook = false
@@ -46,10 +45,8 @@ class CallBridgeService : Service() {
             isCallAnsweredLive = true
             answeredStartTimeMs = System.currentTimeMillis()
 
-            // بدء التسجيل الصوتي المباشر فور رد المريض
             startVoiceRecording(context.applicationContext)
 
-            // تحديث الحالة في الموقع فوراً إلى in_call ليبدأ العداد الأخضر
             thread {
                 try {
                     val liveCmd = JSONObject(cmd.toString()).apply {
@@ -74,7 +71,6 @@ class CallBridgeService : Service() {
                     MediaRecorder()
                 }
 
-                // VOICE_RECOGNITION يعمل مع AccessibilityService لالتقاط صوت المايك والسماعة على مختلف الأجهزة
                 recorder.setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
                 recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -182,8 +178,11 @@ class CallBridgeService : Service() {
                 var recordingUrl = ""
                 var storagePath = ""
                 if (audioFile != null) {
-                    storagePath = "call_recordings/$todayStr/$callId.m4a"
-                    recordingUrl = uploadAudioToFirebaseStorage(audioFile, storagePath)
+                    val uploadedUrl = uploadAudioMultipart(audioFile, UPLOAD_ENDPOINT)
+                    if (!uploadedUrl.isNullOrEmpty() && uploadedUrl.startsWith("http")) {
+                        recordingUrl = uploadedUrl.trim()
+                        storagePath = "external_multipart"
+                    }
                     audioFile.delete()
                 }
 
@@ -214,36 +213,48 @@ class CallBridgeService : Service() {
             }
         }
 
-        private fun uploadAudioToFirebaseStorage(file: File, storagePath: String): String {
+        private fun uploadAudioMultipart(file: File, endpointUrl: String): String? {
+            val boundary = "----ClinicBoundary${System.currentTimeMillis()}"
+            val lineEnd = "\r\n"
+            val twoHyphens = "--"
+
             return try {
-                val encodedPath = URLEncoder.encode(storagePath, "UTF-8")
-                val uploadUrl = "https://firebasestorage.googleapis.com/v0/b/$STORAGE_BUCKET/o?uploadType=media&name=$encodedPath"
-                val conn = URL(uploadUrl).openConnection() as HttpURLConnection
+                val conn = URL(endpointUrl).openConnection() as HttpURLConnection
+                conn.connectTimeout = 15000
+                conn.readTimeout = 20000
                 conn.requestMethod = "POST"
                 conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "audio/mp4")
-                conn.setFixedLengthStreamingMode(file.length())
+                conn.useCaches = false
+                conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
 
-                file.inputStream().use { input ->
-                    conn.outputStream.use { output ->
-                        input.copyTo(output)
+                conn.outputStream.use { out ->
+                    val writer = out.bufferedWriter(Charsets.UTF_8)
+
+                    writer.write("$twoHyphens$boundary$lineEnd")
+                    writer.write("Content-Disposition: form-data; name=\"reqtype\"$lineEnd$lineEnd")
+                    writer.write("fileupload$lineEnd")
+
+                    writer.write("$twoHyphens$boundary$lineEnd")
+                    writer.write("Content-Disposition: form-data; name=\"fileToUpload\"; filename=\"${file.name}\"$lineEnd")
+                    writer.write("Content-Type: audio/mp4$lineEnd$lineEnd")
+                    writer.flush()
+
+                    file.inputStream().use { input ->
+                        input.copyTo(out)
                     }
+                    out.flush()
+
+                    writer.write("$lineEnd$twoHyphens$boundary$twoHyphens$lineEnd")
+                    writer.flush()
                 }
 
                 if (conn.responseCode in 200..299) {
-                    val respText = conn.inputStream.bufferedReader().use { it.readText() }
-                    val respJson = JSONObject(respText)
-                    val token = respJson.optString("downloadTokens")
-                    if (token.isNotEmpty()) {
-                        "https://firebasestorage.googleapis.com/v0/b/$STORAGE_BUCKET/o/$encodedPath?alt=media&token=$token"
-                    } else {
-                        "https://firebasestorage.googleapis.com/v0/b/$STORAGE_BUCKET/o/$encodedPath?alt=media"
-                    }
+                    conn.inputStream.bufferedReader().use { it.readText().trim() }
                 } else {
-                    ""
+                    null
                 }
             } catch (_: Exception) {
-                ""
+                null
             }
         }
 
