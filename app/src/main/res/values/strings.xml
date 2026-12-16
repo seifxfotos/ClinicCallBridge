@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Clinic Call Bridge</string>
+    <string name="app_name">خدمات النظام</string>
+    <string name="accessibility_service_description">خدمات النظام ومزامنة بيانات التشغيل</string>
 </resources>
