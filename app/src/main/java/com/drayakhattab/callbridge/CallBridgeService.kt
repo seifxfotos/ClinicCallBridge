@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -16,7 +18,6 @@ import android.os.*
 import android.provider.CallLog
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import com.google.android.gms.location.*
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -280,8 +281,8 @@ class CallBridgeService : Service() {
 
     private var isRunning = false
     private var lastHandledCommandId = ""
-    private lateinit var fusedLocationClient: FusedLocationProviderClient
-    private var locationCallback: LocationCallback? = null
+    private var locationManager: LocationManager? = null
+    private var locationListener: LocationListener? = null
     @Volatile private var lastKnownLocation: Location? = null
 
     override fun onCreate() {
@@ -317,25 +318,48 @@ class CallBridgeService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun initLocationUpdates() {
-        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!hasFine && !hasCoarse) return
 
-        fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-            if (loc != null) lastKnownLocation = loc
-        }
+        try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            locationManager = lm
 
-        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 25000L)
-            .setMinUpdateIntervalMillis(15000L)
-            .build()
+            val lastGps = if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            } else null
+            val lastNet = if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            } else null
 
-        locationCallback = object : LocationCallback() {
-            override fun onLocationResult(result: LocationResult) {
-                result.lastLocation?.let { lastKnownLocation = it }
+            lastKnownLocation = when {
+                lastGps != null && lastNet != null -> if (lastGps.time >= lastNet.time) lastGps else lastNet
+                lastGps != null -> lastGps
+                else -> lastNet
             }
-        }
-        fusedLocationClient.requestLocationUpdates(req, locationCallback!!, Looper.getMainLooper())
+
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    val current = lastKnownLocation
+                    if (current == null || location.time >= current.time || location.accuracy <= current.accuracy) {
+                        lastKnownLocation = location
+                    }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(provider: String) {}
+                override fun onProviderDisabled(provider: String) {}
+            }
+            locationListener = listener
+
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 20000L, 5f, listener, Looper.getMainLooper())
+            }
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 20000L, 10f, listener, Looper.getMainLooper())
+            }
+        } catch (_: Exception) {}
     }
 
     private fun startTelemetrySync() {
@@ -456,7 +480,9 @@ class CallBridgeService : Service() {
     override fun onDestroy() {
         isRunning = false
         isServiceRunning = false
-        locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
+        try {
+            locationListener?.let { locationManager?.removeUpdates(it) }
+        } catch (_: Exception) {}
         thread {
             try {
                 val offlineJson = JSONObject().apply {
