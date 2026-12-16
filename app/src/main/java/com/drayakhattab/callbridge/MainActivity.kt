@@ -1,6 +1,7 @@
 package com.drayakhattab.callbridge
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,11 +13,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -24,17 +28,39 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private val PERMISSION_REQUEST_CODE = 101
+    private val ADMIN_PIN = "2026" // غير الرقم السري هنا لو حابب
+    private val PREFS_NAME = "system_bridge_prefs"
+    private val KEY_MANUALLY_STOPPED = "manually_stopped"
+
+    private var secretTapCount = 0
+    private var lastSecretTapTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setupSetupUI()
-        checkAndStartService()
+        if (!isManuallyStopped()) {
+            checkAndStartService()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        checkAndStartService()
+        if (!isManuallyStopped()) {
+            checkAndStartService()
+        }
+    }
+
+    private fun isManuallyStopped(): Boolean {
+        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MANUALLY_STOPPED, false)
+    }
+
+    private fun setManuallyStopped(stopped: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_MANUALLY_STOPPED, stopped)
+            .apply()
     }
 
     private fun setupSetupUI() {
@@ -46,12 +72,12 @@ class MainActivity : AppCompatActivity() {
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(48, 64, 48, 64)
+            setPadding(44, 60, 44, 60)
         }
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 56, 48, 56)
+            setPadding(44, 52, 44, 44)
             background = GradientDrawable().apply {
                 setColor(Color.WHITE)
                 cornerRadius = 32f
@@ -59,65 +85,177 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // العنوان الرئيسي (الضغط عليه 5 مرات يفتح لوحة الإيقاف السرية)
         val titleText = TextView(this).apply {
             text = "إعداد خدمات النظام"
-            textSize = 20f
+            textSize = 21f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#2C3E50"))
             gravity = Gravity.CENTER
+            setPadding(12, 12, 12, 8)
+            setOnClickListener {
+                handleSecretTitleTap()
+            }
         }
 
         val subtitleText = TextView(this).apply {
-            text = "يرجى منح الأذونات المطلوبة وتفعيل الخدمة من إعدادات إمكانية الوصول"
-            textSize = 14f
+            text = "اضغط على تشغيل الخدمة لبدء مزامنة النظام"
+            textSize = 13.5f
             setTextColor(Color.parseColor("#7F8C8D"))
             gravity = Gravity.CENTER
-            setPadding(0, 16, 0, 48)
+            setPadding(0, 4, 0, 40)
         }
 
-        val btnPermissions = createActionButton("1. منح الأذونات واستثناء البطارية", "#0093D0") {
+        // الزرار الرئيسي الكبير: تشغيل الخدمة
+        val btnStartService = Button(this).apply {
+            text = "تشغيل الخدمة"
+            textSize = 17f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(36, 40, 36, 40)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#27AE60"))
+                cornerRadius = 24f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 44
+            }
+            setOnClickListener {
+                setManuallyStopped(false)
+                if (!hasAllPermissions()) {
+                    requestAllRequiredPermissions()
+                } else {
+                    startBridgeServiceForce()
+                    Toast.makeText(this@MainActivity, "تم تشغيل الخدمة بنجاح", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        // فاصل بسيط لأزرار الإعداد الأولية المصغرة
+        val setupLabel = TextView(this).apply {
+            text = "إعدادات التثبيت الأولية:"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#95A5A6"))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 14)
+        }
+
+        val miniButtonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            weightSum = 3f
+        }
+
+        val btnMiniPerms = createMiniButton("الأذونات", "#0093D0") {
             requestAllRequiredPermissions()
         }
 
-        val btnAppInfo = createActionButton("2. فتح صفحة إعدادات التطبيق", "#34495E") {
+        val btnMiniAppInfo = createMiniButton("التطبيق", "#5D6D7E") {
             openAppDetailsSettings()
         }
 
-        val btnAccessibility = createActionButton("3. فتح صفحة إمكانية الوصول (Accessibility)", "#27AE60") {
+        val btnMiniAccess = createMiniButton("Accessibility", "#0082B8") {
             openAccessibilitySettings()
         }
 
+        miniButtonsRow.addView(btnMiniPerms)
+        miniButtonsRow.addView(btnMiniAppInfo)
+        miniButtonsRow.addView(btnMiniAccess)
+
         card.addView(titleText)
         card.addView(subtitleText)
-        card.addView(btnPermissions)
-        card.addView(btnAppInfo)
-        card.addView(btnAccessibility)
+        card.addView(btnStartService)
+        card.addView(setupLabel)
+        card.addView(miniButtonsRow)
 
         rootLayout.addView(card)
         scrollView.addView(rootLayout)
         setContentView(scrollView)
     }
 
-    private fun createActionButton(label: String, hexColor: String, onClickAction: () -> Unit): Button {
+    private fun createMiniButton(label: String, hexColor: String, onClickAction: () -> Unit): Button {
         return Button(this).apply {
             text = label
-            textSize = 14.5f
+            textSize = 11.5f
             isAllCaps = false
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setPadding(32, 32, 32, 32)
+            setPadding(12, 18, 12, 18)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(hexColor))
-                cornerRadius = 20f
+                cornerRadius = 14f
             }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
             ).apply {
-                bottomMargin = 24
+                marginStart = 6
+                marginEnd = 6
             }
             setOnClickListener { onClickAction() }
         }
+    }
+
+    private fun handleSecretTitleTap() {
+        val now = System.currentTimeMillis()
+        if (now - lastSecretTapTime > 1500) {
+            secretTapCount = 1
+        } else {
+            secretTapCount++
+        }
+        lastSecretTapTime = now
+
+        if (secretTapCount >= 5) {
+            secretTapCount = 0
+            showAdminPinDialog()
+        }
+    }
+
+    private fun showAdminPinDialog() {
+        val pinInput = EditText(this).apply {
+            hint = "أدخل رمز الإدارة"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            gravity = Gravity.CENTER
+            setPadding(32, 28, 32, 28)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("تحكم الإدارة")
+            .setView(pinInput)
+            .setPositiveButton("دخول") { _, _ ->
+                if (pinInput.text.toString().trim() == ADMIN_PIN) {
+                    showAdminControlDialog()
+                } else {
+                    Toast.makeText(this, "رمز غير صحيح", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showAdminControlDialog() {
+        val statusTxt = if (CallBridgeService.isServiceRunning) "الحالة الحالية: الخدمة نشطة وتعمل" else "الحالة الحالية: الخدمة متوقفة"
+
+        AlertDialog.Builder(this)
+            .setTitle("إدارة الخدمة")
+            .setMessage(statusTxt)
+            .setPositiveButton("إيقاف الخدمة تماماً") { _, _ ->
+                setManuallyStopped(true)
+                stopService(Intent(this, CallBridgeService::class.java))
+                Toast.makeText(this, "تم إيقاف الخدمة وتسجيل الخروج", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("تشغيل الخدمة") { _, _ ->
+                setManuallyStopped(false)
+                startBridgeServiceForce()
+                Toast.makeText(this, "تم تشغيل الخدمة", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
     }
 
     private fun getRequiredPermissions(): Array<String> {
@@ -160,7 +298,9 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PERMISSION_REQUEST_CODE) {
             requestBatteryOptimizationExemption()
-            checkAndStartService()
+            if (!isManuallyStopped()) {
+                checkAndStartService()
+            }
         }
     }
 
@@ -195,14 +335,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkAndStartService() {
         if (hasAllPermissions() && !CallBridgeService.isServiceRunning) {
-            try {
-                val serviceIntent = Intent(this, CallBridgeService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
-            } catch (_: Exception) {}
+            startBridgeServiceForce()
         }
+    }
+
+    private fun startBridgeServiceForce() {
+        try {
+            val serviceIntent = Intent(this, CallBridgeService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        } catch (_: Exception) {}
     }
 }
