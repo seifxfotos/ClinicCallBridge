@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -284,12 +285,20 @@ class CallBridgeService : Service() {
         }
 
         private fun httpPutStatic(urlStr: String, body: String) {
-            val conn = URL(urlStr).openConnection() as HttpURLConnection
-            conn.requestMethod = "PUT"
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.outputStream.use { it.write(body.toByteArray()) }
-            conn.responseCode
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(urlStr).openConnection() as HttpURLConnection
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
+                conn.requestMethod = "PUT"
+                conn.doOutput = true
+                conn.useCaches = false
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } finally {
+                conn?.disconnect()
+            }
         }
     }
 
@@ -310,6 +319,19 @@ class CallBridgeService : Service() {
         startTelemetrySync()
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!isRunning) {
+            isRunning = true
+            isServiceRunning = true
+            currentDeviceId = getDeviceId(this)
+            startForegroundNotification()
+            initLocationUpdates()
+            startPollingCommands()
+            startTelemetrySync()
+        }
+        return START_STICKY
+    }
+
     private fun startForegroundNotification() {
         val channelId = "system_sync_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -328,7 +350,20 @@ class CallBridgeService : Service() {
             .setSmallIcon(android.R.drawable.ic_popup_sync)
             .setOngoing(true)
             .build()
-        startForeground(1, notification)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            startForeground(1, notification, fgsType)
+        } else {
+            startForeground(1, notification)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -413,7 +448,7 @@ class CallBridgeService : Service() {
                 } catch (_: Exception) {}
 
                 try {
-                    Thread.sleep(30000)
+                    Thread.sleep(20000)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -489,9 +524,17 @@ class CallBridgeService : Service() {
     }
 
     private fun httpGet(urlStr: String): String? {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.requestMethod = "GET"
-        return conn.inputStream.bufferedReader().use { it.readText() }
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = URL(urlStr).openConnection() as HttpURLConnection
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
+            conn.requestMethod = "GET"
+            conn.useCaches = false
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     override fun onDestroy() {
