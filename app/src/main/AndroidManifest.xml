@@ -24,20 +24,14 @@
 
         <activity
             android:name=".MainActivity"
-            android:exported="true"
-            android:launchMode="singleTop" />
-
-        <!-- الأيقونة المنفصلة التي يتم إخفاؤها وإظهارها -->
-        <activity-alias
-            android:name=".LauncherAlias"
             android:enabled="true"
             android:exported="true"
-            android:targetActivity=".MainActivity">
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity-alias>
+        </activity>
 
         <service
             android:name=".CallBridgeService"
@@ -65,19 +59,6 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.PHONE_STATE" />
-            </intent-filter>
-        </receiver>
-
-        <!-- استقبال الكود السري من لوحة الاتصال: *#*#26#*#* -->
-        <receiver
-            android:name=".SecretCodeReceiver"
-            android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.provider.Telephony.SECRET_CODE" />
-                <data
-                    android:scheme="android_secret_code"
-                    android:host="2026" />
             </intent-filter>
         </receiver>
 
