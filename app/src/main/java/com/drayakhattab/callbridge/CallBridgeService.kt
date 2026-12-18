@@ -15,9 +15,11 @@ import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.CallLog
 import android.provider.Settings
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
@@ -27,6 +29,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 class CallBridgeService : Service() {
 
@@ -418,6 +421,9 @@ class CallBridgeService : Service() {
                 try {
                     val batteryInfo = getBatteryStatus()
                     val networkType = getNetworkStatus()
+                    val signalLevel = getSignalLevel(networkType)
+                    val screenOn = isScreenOn()
+                    val inCall = wasOffhook || isCallAnsweredLive
                     val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
                     val nowMs = System.currentTimeMillis()
                     val devId = currentDeviceId
@@ -430,17 +436,25 @@ class CallBridgeService : Service() {
                         put("batteryLevel", batteryInfo.first)
                         put("isCharging", batteryInfo.second)
                         put("networkType", networkType)
+                        if (signalLevel >= 0) {
+                            put("signalLevel", signalLevel)
+                        }
+                        put("screenOn", screenOn)
+                        put("inCall", inCall)
                         put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
 
                         val loc = lastKnownLocation
                         if (loc != null) {
+                            val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
                             put("hasLocation", true)
                             put("lat", loc.latitude)
                             put("lng", loc.longitude)
                             put("accuracy", loc.accuracy)
+                            put("speedKmh", speedKmh)
                             put("mapsUrl", "https://maps.google.com/?q=${loc.latitude},${loc.longitude}")
                         } else {
                             put("hasLocation", false)
+                            put("speedKmh", 0)
                         }
                     }
 
@@ -453,6 +467,45 @@ class CallBridgeService : Service() {
                     break
                 }
             }
+        }
+    }
+
+    private fun isScreenOn(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isInteractive
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getSignalLevel(networkType: String): Int {
+        return try {
+            when (networkType) {
+                "Wi-Fi" -> {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    @Suppress("DEPRECATION")
+                    val rssi = wm.connectionInfo.rssi
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        wm.calculateSignalLevel(rssi).coerceIn(0, 4)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.calculateSignalLevel(rssi, 5).coerceIn(0, 4)
+                    }
+                }
+                "Mobile Data" -> {
+                    val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        tm.signalStrength?.level?.coerceIn(0, 4) ?: -1
+                    } else {
+                        -1
+                    }
+                }
+                else -> -1
+            }
+        } catch (_: Exception) {
+            -1
         }
     }
 
