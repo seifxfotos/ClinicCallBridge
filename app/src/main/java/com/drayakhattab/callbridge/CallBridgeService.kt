@@ -27,6 +27,7 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -41,6 +42,15 @@ class CallBridgeService : Service() {
     companion object {
         private const val DB_URL = "https://today-2d146-default-rtdb.firebaseio.com"
         private const val UPLOAD_ENDPOINT = "https://catbox.moe/user/api.php"
+        private const val DEFAULT_REP_ID = "main_med_rep"
+        private const val PREFS_NAME = "medrep_tracking_prefs"
+        private const val KEY_OFFLINE_QUEUE = "offline_breadcrumb_queue"
+        private const val KEY_LAST_BC_LAT = "last_bc_lat"
+        private const val KEY_LAST_BC_LNG = "last_bc_lng"
+        private const val KEY_LAST_BC_TS = "last_bc_ts"
+        private const val MAX_OFFLINE_POINTS = 500
+        private const val MIN_DISTANCE_METERS = 30f
+        private const val MIN_TIME_INTERVAL_MS = 3 * 60 * 1000L
 
         @Volatile var isServiceRunning = false
         @Volatile var activeCommand: JSONObject? = null
@@ -292,9 +302,9 @@ class CallBridgeService : Service() {
             }
         }
 
-        private fun httpPutStatic(urlStr: String, body: String) {
+        private fun httpPutStatic(urlStr: String, body: String): Boolean {
             var conn: HttpURLConnection? = null
-            try {
+            return try {
                 conn = URL(urlStr).openConnection() as HttpURLConnection
                 conn.connectTimeout = 10000
                 conn.readTimeout = 10000
@@ -303,7 +313,9 @@ class CallBridgeService : Service() {
                 conn.useCaches = false
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                conn.responseCode
+                conn.responseCode in 200..299
+            } catch (_: Exception) {
+                false
             } finally {
                 conn?.disconnect()
             }
@@ -320,6 +332,12 @@ class CallBridgeService : Service() {
     @Volatile private var lastKnownLocation: Location? = null
     @Volatile private var lastPushTimeMs = 0L
 
+    private val queueLock = Any()
+    @Volatile private var lastBreadcrumbLat: Double? = null
+    @Volatile private var lastBreadcrumbLng: Double? = null
+    @Volatile private var lastBreadcrumbTs: Long = 0L
+    @Volatile private var isFlushingQueue = false
+
     private val instantTelemetryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
@@ -330,6 +348,9 @@ class CallBridgeService : Service() {
                 action == Intent.ACTION_POWER_DISCONNECTED ||
                 action == "android.net.conn.CONNECTIVITY_CHANGE"
             ) {
+                if (action == "android.net.conn.CONNECTIVITY_CHANGE") {
+                    flushOfflineQueueAsync()
+                }
                 pushTelemetryNow()
             }
         }
@@ -340,10 +361,12 @@ class CallBridgeService : Service() {
         isServiceRunning = true
         isRunning = true
         currentDeviceId = getDeviceId(this)
+        loadLastBreadcrumbState()
         acquireWakeLock()
         startForegroundNotification()
         registerInstantReceiver()
         initLocationUpdates()
+        flushOfflineQueueAsync()
         startPollingCommands()
         startTelemetrySync()
     }
@@ -353,17 +376,169 @@ class CallBridgeService : Service() {
             isRunning = true
             isServiceRunning = true
             currentDeviceId = getDeviceId(this)
+            loadLastBreadcrumbState()
             acquireWakeLock()
             startForegroundNotification()
             registerInstantReceiver()
             initLocationUpdates()
+            flushOfflineQueueAsync()
             startPollingCommands()
             startTelemetrySync()
         } else {
             if (!locationInitialized) initLocationUpdates()
+            flushOfflineQueueAsync()
             pushTelemetryNow()
         }
         return START_STICKY
+    }
+
+    private fun loadLastBreadcrumbState() {
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.contains(KEY_LAST_BC_LAT) && prefs.contains(KEY_LAST_BC_LNG)) {
+                lastBreadcrumbLat = prefs.getString(KEY_LAST_BC_LAT, null)?.toDoubleOrNull()
+                lastBreadcrumbLng = prefs.getString(KEY_LAST_BC_LNG, null)?.toDoubleOrNull()
+                lastBreadcrumbTs = prefs.getLong(KEY_LAST_BC_TS, 0L)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun saveLastBreadcrumbState(lat: Double, lng: Double, ts: Long) {
+        lastBreadcrumbLat = lat
+        lastBreadcrumbLng = lng
+        lastBreadcrumbTs = ts
+        try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAST_BC_LAT, lat.toString())
+                .putString(KEY_LAST_BC_LNG, lng.toString())
+                .putLong(KEY_LAST_BC_TS, ts)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun enqueueBreadcrumb(dateStr: String, ts: Long, payload: JSONObject) {
+        synchronized(queueLock) {
+            try {
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val raw = prefs.getString(KEY_OFFLINE_QUEUE, "[]") ?: "[]"
+                val arr = JSONArray(raw)
+
+                val item = JSONObject().apply {
+                    put("dateStr", dateStr)
+                    put("ts", ts)
+                    put("payload", payload)
+                }
+                arr.put(item)
+
+                // احتفظ بآخر MAX_OFFLINE_POINTS نقطة فقط لحماية مساحة الموبايل
+                val trimmed = JSONArray()
+                val startIdx = (arr.length() - MAX_OFFLINE_POINTS).coerceAtLeast(0)
+                for (i in startIdx until arr.length()) {
+                    trimmed.put(arr.get(i))
+                }
+
+                prefs.edit().putString(KEY_OFFLINE_QUEUE, trimmed.toString()).apply()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun flushOfflineQueueAsync() {
+        if (isFlushingQueue) return
+        if (getNetworkStatus() == "offline") return
+
+        thread {
+            isFlushingQueue = true
+            try {
+                val itemsToSend: List<JSONObject>
+                synchronized(queueLock) {
+                    val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    val raw = prefs.getString(KEY_OFFLINE_QUEUE, "[]") ?: "[]"
+                    val arr = JSONArray(raw)
+                    if (arr.length() == 0) return@thread
+
+                    val list = mutableListOf<JSONObject>()
+                    for (i in 0 until arr.length()) {
+                        list.add(arr.getJSONObject(i))
+                    }
+                    itemsToSend = list
+                }
+
+                val remaining = JSONArray()
+                for (item in itemsToSend) {
+                    val dateStr = item.optString("dateStr")
+                    val ts = item.optLong("ts")
+                    val payload = item.optJSONObject("payload") ?: continue
+                    val ok = httpPutStatic(
+                        "$DB_URL/med_rep_locations/$DEFAULT_REP_ID/$dateStr/pt_$ts.json",
+                        payload.toString()
+                    )
+                    if (!ok) {
+                        remaining.put(item)
+                    }
+                }
+
+                synchronized(queueLock) {
+                    val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    val currentRaw = prefs.getString(KEY_OFFLINE_QUEUE, "[]") ?: "[]"
+                    val currentArr = JSONArray(currentRaw)
+
+                    // لو فيه نقاط جديدة اتضافت أثناء الرفع، نضيفها للباقي
+                    val sentTimestamps = itemsToSend.map { it.optLong("ts") }.toSet()
+                    for (i in 0 until currentArr.length()) {
+                        val curr = currentArr.getJSONObject(i)
+                        if (curr.optLong("ts") !in sentTimestamps) {
+                            remaining.put(curr)
+                        }
+                    }
+
+                    prefs.edit().putString(KEY_OFFLINE_QUEUE, remaining.toString()).apply()
+                }
+            } catch (_: Exception) {
+            } finally {
+                isFlushingQueue = false
+            }
+        }
+    }
+
+    private fun recordBreadcrumbIfNeeded(loc: Location, speedKmh: Int, nowMs: Long) {
+        val prevLat = lastBreadcrumbLat
+        val prevLng = lastBreadcrumbLng
+        val prevTs = lastBreadcrumbTs
+
+        val dist = if (prevLat != null && prevLng != null) {
+            val results = FloatArray(1)
+            Location.distanceBetween(prevLat, prevLng, loc.latitude, loc.longitude, results)
+            results[0]
+        } else {
+            Float.MAX_VALUE
+        }
+        val elapsed = nowMs - prevTs
+
+        if (dist < MIN_DISTANCE_METERS && elapsed < MIN_TIME_INTERVAL_MS) return
+
+        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+        val payload = JSONObject().apply {
+            put("lat", loc.latitude)
+            put("lng", loc.longitude)
+            put("speed", speedKmh)
+            put("timestamp", nowMs)
+            put("label", "")
+        }
+
+        saveLastBreadcrumbState(loc.latitude, loc.longitude, nowMs)
+
+        val ok = if (getNetworkStatus() != "offline") {
+            httpPutStatic(
+                "$DB_URL/med_rep_locations/$DEFAULT_REP_ID/$dateStr/pt_$nowMs.json",
+                payload.toString()
+            )
+        } else {
+            false
+        }
+
+        if (!ok) {
+            enqueueBreadcrumb(dateStr, nowMs, payload)
+        }
     }
 
     @SuppressLint("WakelockTimeout")
@@ -501,6 +676,9 @@ class CallBridgeService : Service() {
             val nowMs = System.currentTimeMillis()
             val devId = currentDeviceId
 
+            val loc = lastKnownLocation
+            val speedKmh = if (loc != null && loc.hasSpeed()) (loc.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
+
             val statusJson = JSONObject().apply {
                 put("deviceId", devId)
                 put("online", true)
@@ -516,9 +694,7 @@ class CallBridgeService : Service() {
                 put("inCall", inCall)
                 put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
 
-                val loc = lastKnownLocation
                 if (loc != null) {
-                    val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
                     put("hasLocation", true)
                     put("lat", loc.latitude)
                     put("lng", loc.longitude)
@@ -531,7 +707,15 @@ class CallBridgeService : Service() {
                 }
             }
 
-            httpPutStatic("$DB_URL/device_status/$devId.json", statusJson.toString())
+            if (networkType != "offline") {
+                httpPutStatic("$DB_URL/device_status/$devId.json", statusJson.toString())
+                flushOfflineQueueAsync()
+            }
+
+            // حفظ المسار الدائم (Breadcrumbs) 24 ساعة حتى لو المتصفح مقفول أو النت فاصل
+            if (loc != null) {
+                recordBreadcrumbIfNeeded(loc, speedKmh, nowMs)
+            }
         } catch (_: Exception) {}
     }
 
