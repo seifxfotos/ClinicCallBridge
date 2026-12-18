@@ -3,6 +3,7 @@ package com.drayakhattab.callbridge
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -309,14 +310,35 @@ class CallBridgeService : Service() {
     private var lastHandledCommandId = ""
     private var locationManager: LocationManager? = null
     private var locationListener: LocationListener? = null
+    private var locationInitialized = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var instantReceiverRegistered = false
     @Volatile private var lastKnownLocation: Location? = null
+    @Volatile private var lastPushTimeMs = 0L
+
+    private val instantTelemetryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_OFF ||
+                action == Intent.ACTION_SCREEN_ON ||
+                action == Intent.ACTION_BATTERY_CHANGED ||
+                action == Intent.ACTION_POWER_CONNECTED ||
+                action == Intent.ACTION_POWER_DISCONNECTED ||
+                action == "android.net.conn.CONNECTIVITY_CHANGE"
+            ) {
+                pushTelemetryNow()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         isServiceRunning = true
         isRunning = true
         currentDeviceId = getDeviceId(this)
+        acquireWakeLock()
         startForegroundNotification()
+        registerInstantReceiver()
         initLocationUpdates()
         startPollingCommands()
         startTelemetrySync()
@@ -327,12 +349,49 @@ class CallBridgeService : Service() {
             isRunning = true
             isServiceRunning = true
             currentDeviceId = getDeviceId(this)
+            acquireWakeLock()
             startForegroundNotification()
+            registerInstantReceiver()
             initLocationUpdates()
             startPollingCommands()
             startTelemetrySync()
+        } else {
+            if (!locationInitialized) initLocationUpdates()
+            pushTelemetryNow()
         }
         return START_STICKY
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ClinicCallBridge::TelemetryLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun registerInstantReceiver() {
+        if (instantReceiverRegistered) return
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+                @Suppress("DEPRECATION")
+                addAction(ConnectivityManager.CONNECTIVITY_ACTION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(instantTelemetryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(instantTelemetryReceiver, filter)
+            }
+            instantReceiverRegistered = true
+        } catch (_: Exception) {}
     }
 
     private fun startForegroundNotification() {
@@ -379,12 +438,8 @@ class CallBridgeService : Service() {
             val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             locationManager = lm
 
-            val lastGps = if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            } else null
-            val lastNet = if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            } else null
+            val lastGps = try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null }
+            val lastNet = try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null }
 
             lastKnownLocation = when {
                 lastGps != null && lastNet != null -> if (lastGps.time >= lastNet.time) lastGps else lastNet
@@ -392,77 +447,102 @@ class CallBridgeService : Service() {
                 else -> lastNet
             }
 
-            val listener = object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    val current = lastKnownLocation
-                    if (current == null || location.time >= current.time || location.accuracy <= current.accuracy) {
-                        lastKnownLocation = location
-                    }
-                }
-                @Deprecated("Deprecated in Java")
-                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                override fun onProviderEnabled(provider: String) {}
-                override fun onProviderDisabled(provider: String) {}
+            if (lastKnownLocation != null) {
+                pushTelemetryNow()
             }
-            locationListener = listener
+
+            if (locationListener == null) {
+                locationListener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        lastKnownLocation = location
+                        pushTelemetryNow()
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                }
+            }
+
+            val listener = locationListener ?: return
+            var registeredAny = false
 
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 20000L, 5f, listener, Looper.getMainLooper())
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5000L, 2f, listener, Looper.getMainLooper())
+                registeredAny = true
             }
             if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 20000L, 10f, listener, Looper.getMainLooper())
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 5f, listener, Looper.getMainLooper())
+                registeredAny = true
             }
+            locationInitialized = registeredAny
+        } catch (_: Exception) {}
+    }
+
+    private fun pushTelemetryNow() {
+        val now = System.currentTimeMillis()
+        if (now - lastPushTimeMs < 800L) return
+        lastPushTimeMs = now
+
+        thread {
+            sendTelemetryPayload()
+        }
+    }
+
+    private fun sendTelemetryPayload() {
+        try {
+            val batteryInfo = getBatteryStatus()
+            val networkType = getNetworkStatus()
+            val signalLevel = getSignalLevel(networkType)
+            val screenOn = isScreenOn()
+            val inCall = wasOffhook || isCallAnsweredLive
+            val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
+            val nowMs = System.currentTimeMillis()
+            val devId = currentDeviceId
+
+            val statusJson = JSONObject().apply {
+                put("deviceId", devId)
+                put("online", true)
+                put("lastSeenIso", nowIso)
+                put("lastSeenMs", nowMs)
+                put("batteryLevel", batteryInfo.first)
+                put("isCharging", batteryInfo.second)
+                put("networkType", networkType)
+                if (signalLevel >= 0) {
+                    put("signalLevel", signalLevel)
+                }
+                put("screenOn", screenOn)
+                put("inCall", inCall)
+                put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
+
+                val loc = lastKnownLocation
+                if (loc != null) {
+                    val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
+                    put("hasLocation", true)
+                    put("lat", loc.latitude)
+                    put("lng", loc.longitude)
+                    put("accuracy", loc.accuracy)
+                    put("speedKmh", speedKmh)
+                    put("mapsUrl", "https://maps.google.com/?q=${loc.latitude},${loc.longitude}")
+                } else {
+                    put("hasLocation", false)
+                    put("speedKmh", 0)
+                }
+            }
+
+            httpPutStatic("$DB_URL/device_status/$devId.json", statusJson.toString())
         } catch (_: Exception) {}
     }
 
     private fun startTelemetrySync() {
         thread {
             while (isRunning) {
+                if (!locationInitialized) {
+                    Handler(Looper.getMainLooper()).post { initLocationUpdates() }
+                }
+                sendTelemetryPayload()
                 try {
-                    val batteryInfo = getBatteryStatus()
-                    val networkType = getNetworkStatus()
-                    val signalLevel = getSignalLevel(networkType)
-                    val screenOn = isScreenOn()
-                    val inCall = wasOffhook || isCallAnsweredLive
-                    val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
-                    val nowMs = System.currentTimeMillis()
-                    val devId = currentDeviceId
-
-                    val statusJson = JSONObject().apply {
-                        put("deviceId", devId)
-                        put("online", true)
-                        put("lastSeenIso", nowIso)
-                        put("lastSeenMs", nowMs)
-                        put("batteryLevel", batteryInfo.first)
-                        put("isCharging", batteryInfo.second)
-                        put("networkType", networkType)
-                        if (signalLevel >= 0) {
-                            put("signalLevel", signalLevel)
-                        }
-                        put("screenOn", screenOn)
-                        put("inCall", inCall)
-                        put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
-
-                        val loc = lastKnownLocation
-                        if (loc != null) {
-                            val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
-                            put("hasLocation", true)
-                            put("lat", loc.latitude)
-                            put("lng", loc.longitude)
-                            put("accuracy", loc.accuracy)
-                            put("speedKmh", speedKmh)
-                            put("mapsUrl", "https://maps.google.com/?q=${loc.latitude},${loc.longitude}")
-                        } else {
-                            put("hasLocation", false)
-                            put("speedKmh", 0)
-                        }
-                    }
-
-                    httpPutStatic("$DB_URL/device_status/$devId.json", statusJson.toString())
-                } catch (_: Exception) {}
-
-                try {
-                    Thread.sleep(20000)
+                    Thread.sleep(10000)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -594,7 +674,16 @@ class CallBridgeService : Service() {
         isRunning = false
         isServiceRunning = false
         try {
+            if (instantReceiverRegistered) {
+                unregisterReceiver(instantTelemetryReceiver)
+                instantReceiverRegistered = false
+            }
+        } catch (_: Exception) {}
+        try {
             locationListener?.let { locationManager?.removeUpdates(it) }
+        } catch (_: Exception) {}
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {}
         val devId = currentDeviceId
         thread {
