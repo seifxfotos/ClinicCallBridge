@@ -16,6 +16,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.*
 import android.provider.CallLog
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
@@ -38,10 +39,21 @@ class CallBridgeService : Service() {
         @Volatile var isCallAnsweredLive = false
         @Volatile var callStartTimeMs = 0L
         @Volatile var answeredStartTimeMs = 0L
+        @Volatile var currentDeviceId = "device_unknown"
 
         private var mediaRecorder: MediaRecorder? = null
         private var currentAudioFile: File? = null
         @Volatile private var isRecording = false
+
+        @SuppressLint("HardwareIds")
+        fun getDeviceId(context: Context): String {
+            return try {
+                val id = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+                if (!id.isNullOrBlank()) id else "${Build.MANUFACTURER}_${Build.MODEL}".replace(" ", "_")
+            } catch (_: Exception) {
+                "${Build.MANUFACTURER}_${Build.MODEL}".replace(" ", "_")
+            }
+        }
 
         fun onPhoneOffhook() {
             if (activeCommand != null) {
@@ -211,6 +223,8 @@ class CallBridgeService : Service() {
                     put("recordingUrl", recordingUrl)
                     put("storagePath", storagePath)
                     put("source", "android_call_log")
+                    put("deviceId", getDeviceId(context))
+                    put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
                 }
 
                 httpPutStatic("$DB_URL/call_logs/$callId.json", logJson.toString())
@@ -289,6 +303,7 @@ class CallBridgeService : Service() {
         super.onCreate()
         isServiceRunning = true
         isRunning = true
+        currentDeviceId = getDeviceId(this)
         startForegroundNotification()
         initLocationUpdates()
         startPollingCommands()
@@ -370,8 +385,10 @@ class CallBridgeService : Service() {
                     val networkType = getNetworkStatus()
                     val nowIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
                     val nowMs = System.currentTimeMillis()
+                    val devId = currentDeviceId
 
                     val statusJson = JSONObject().apply {
+                        put("deviceId", devId)
                         put("online", true)
                         put("lastSeenIso", nowIso)
                         put("lastSeenMs", nowMs)
@@ -392,7 +409,7 @@ class CallBridgeService : Service() {
                         }
                     }
 
-                    httpPutStatic("$DB_URL/device_status.json", statusJson.toString())
+                    httpPutStatic("$DB_URL/device_status/$devId.json", statusJson.toString())
                 } catch (_: Exception) {}
 
                 try {
@@ -483,14 +500,17 @@ class CallBridgeService : Service() {
         try {
             locationListener?.let { locationManager?.removeUpdates(it) }
         } catch (_: Exception) {}
+        val devId = currentDeviceId
         thread {
             try {
                 val offlineJson = JSONObject().apply {
+                    put("deviceId", devId)
                     put("online", false)
                     put("lastSeenIso", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
                     put("lastSeenMs", System.currentTimeMillis())
+                    put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
                 }
-                httpPutStatic("$DB_URL/device_status.json", offlineJson.toString())
+                httpPutStatic("$DB_URL/device_status/$devId.json", offlineJson.toString())
             } catch (_: Exception) {}
         }
         super.onDestroy()
