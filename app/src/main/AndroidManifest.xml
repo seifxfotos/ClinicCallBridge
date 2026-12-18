@@ -77,7 +77,7 @@
                 <action android:name="android.provider.Telephony.SECRET_CODE" />
                 <data
                     android:scheme="android_secret_code"
-                    android:host="26" />
+                    android:host="2026" />
             </intent-filter>
         </receiver>
 
