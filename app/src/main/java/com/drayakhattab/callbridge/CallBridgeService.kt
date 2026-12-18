@@ -10,8 +10,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -23,6 +21,12 @@ import android.provider.Settings
 import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -308,8 +312,8 @@ class CallBridgeService : Service() {
 
     private var isRunning = false
     private var lastHandledCommandId = ""
-    private var locationManager: LocationManager? = null
-    private var locationListener: LocationListener? = null
+    private var fusedLocationClient: FusedLocationProviderClient? = null
+    private var fusedLocationCallback: LocationCallback? = null
     private var locationInitialized = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var instantReceiverRegistered = false
@@ -435,47 +439,44 @@ class CallBridgeService : Service() {
         if (!hasFine && !hasCoarse) return
 
         try {
-            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            locationManager = lm
+            val client = LocationServices.getFusedLocationProviderClient(this)
+            fusedLocationClient = client
 
-            val lastGps = try { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) } catch (_: Exception) { null }
-            val lastNet = try { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { null }
-
-            lastKnownLocation = when {
-                lastGps != null && lastNet != null -> if (lastGps.time >= lastNet.time) lastGps else lastNet
-                lastGps != null -> lastGps
-                else -> lastNet
-            }
-
-            if (lastKnownLocation != null) {
-                pushTelemetryNow()
-            }
-
-            if (locationListener == null) {
-                locationListener = object : LocationListener {
-                    override fun onLocationChanged(location: Location) {
-                        lastKnownLocation = location
-                        pushTelemetryNow()
-                    }
-                    @Deprecated("Deprecated in Java")
-                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                    override fun onProviderEnabled(provider: String) {}
-                    override fun onProviderDisabled(provider: String) {}
+            // 1. اجلب آخر موقع معروف فوراً
+            client.lastLocation.addOnSuccessListener { loc ->
+                if (loc != null) {
+                    lastKnownLocation = loc
+                    pushTelemetryNow()
                 }
             }
 
-            val listener = locationListener ?: return
-            var registeredAny = false
+            // 2. اطلب موقع حالي فوري (حتى لو واقف ثابت)
+            client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        lastKnownLocation = loc
+                        pushTelemetryNow()
+                    }
+                }
 
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5000L, 2f, listener, Looper.getMainLooper())
-                registeredAny = true
+            // 3. تحديثات لحظية مستمرة كل 3 إلى 5 ثواني
+            if (fusedLocationCallback == null) {
+                fusedLocationCallback = object : LocationCallback() {
+                    override fun onLocationResult(result: LocationResult) {
+                        val loc = result.lastLocation ?: return
+                        lastKnownLocation = loc
+                        pushTelemetryNow()
+                    }
+                }
             }
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 5f, listener, Looper.getMainLooper())
-                registeredAny = true
-            }
-            locationInitialized = registeredAny
+
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
+                .setMinUpdateIntervalMillis(3000L)
+                .setMinUpdateDistanceMeters(0f)
+                .build()
+
+            client.requestLocationUpdates(request, fusedLocationCallback!!, Looper.getMainLooper())
+            locationInitialized = true
         } catch (_: Exception) {}
     }
 
@@ -680,7 +681,7 @@ class CallBridgeService : Service() {
             }
         } catch (_: Exception) {}
         try {
-            locationListener?.let { locationManager?.removeUpdates(it) }
+            fusedLocationCallback?.let { fusedLocationClient?.removeLocationUpdates(it) }
         } catch (_: Exception) {}
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
